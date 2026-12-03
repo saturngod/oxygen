@@ -19,3 +19,8 @@ if (! filled(config('services.analytics.url'))) {
         ->withoutOverlapping(60)
         ->onOneServer();
 }
+
+Schedule::command('transcodes:fail-stale')
+    ->everyTenMinutes()
+    ->withoutOverlapping(10)
+    ->onOneServer();

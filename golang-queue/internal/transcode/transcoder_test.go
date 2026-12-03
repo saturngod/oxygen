@@ -143,3 +143,23 @@ func TestMediaAspectRatioHelpers(t *testing.T) {
 		t.Fatal("quarter-turn rotation detection is incorrect")
 	}
 }
+
+func TestBuildArgsRestrictsInputToLocalFiles(t *testing.T) {
+	args, err := testTranscoder().buildArgs("input.mp4", testRenditions(t), "/tmp/hls", false, 6, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputIndex := -1
+	whitelistIndex := -1
+	for i, arg := range args {
+		if arg == "-i" && inputIndex == -1 {
+			inputIndex = i
+		}
+		if arg == "-protocol_whitelist" && i+1 < len(args) && args[i+1] == "file" {
+			whitelistIndex = i
+		}
+	}
+	if whitelistIndex == -1 || whitelistIndex > inputIndex {
+		t.Fatalf("expected -protocol_whitelist file before -i, got %v", args)
+	}
+}

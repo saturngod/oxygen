@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\S3MultipartUploadManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
 
@@ -206,6 +207,30 @@ test('profile snapshot survives later edits to the source profile', function () 
     expect($snapshot->name)->toBe('Default')
         ->and($snapshot->qualities)->toBe([VideoQuality::Hd720p->value, VideoQuality::Hd1080p->value])
         ->and($snapshot->video_segment_duration_seconds)->toBe(9);
+});
+
+test('url import pushes the transcode job only after the media file is committed', function () {
+    [$user, $org, $profile] = manageActor();
+
+    $outerTransactionLevel = DB::transactionLevel();
+    $levelsAtPush = [];
+
+    Redis::shouldReceive('lpush')->twice()->andReturnUsing(function () use (&$levelsAtPush): int {
+        $levelsAtPush[] = DB::transactionLevel();
+
+        return 1;
+    });
+
+    $this->actingAs($user)
+        ->withSession(['current_organization_id' => $org->getKey()])
+        ->post('/manage/files/url', [
+            'title' => 'Remote clip',
+            'source_url' => 'https://cdn.example.com/videos/promo.mp4',
+            'profile_id' => $profile->id,
+        ])
+        ->assertRedirect();
+
+    expect($levelsAtPush)->toBe([$outerTransactionLevel, $outerTransactionLevel]);
 });
 
 test('url import requires a valid url', function () {

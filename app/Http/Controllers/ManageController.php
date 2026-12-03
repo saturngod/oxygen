@@ -155,7 +155,7 @@ class ManageController extends Controller
 
         $sourceUrl = (string) $request->string('source_url');
 
-        DB::transaction(function () use ($request, $organizationId, $folderId, $sourceUrl, $profile): void {
+        $mediaFile = DB::transaction(function () use ($request, $organizationId, $folderId, $sourceUrl, $profile): MediaFile {
             $mediaFile = MediaFile::create([
                 'organization_id' => $organizationId,
                 'folder_id' => $folderId,
@@ -167,8 +167,13 @@ class ManageController extends Controller
             ]);
 
             $this->attachProfileSnapshot($mediaFile, $profile);
-            $this->dispatchTranscodeJob($mediaFile, $profile->generate_thumbnail);
+
+            return $mediaFile;
         });
+
+        // Push only after commit: the Go worker reads the row from Postgres and
+        // drops the job if it is not yet visible.
+        $this->dispatchTranscodeJob($mediaFile, $profile->generate_thumbnail);
 
         return back()->with('toast', ['type' => 'success', 'message' => __('Video queued from URL.')]);
     }

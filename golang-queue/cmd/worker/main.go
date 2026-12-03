@@ -7,9 +7,11 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"oxygen/worker/internal/config"
 	"oxygen/worker/internal/db"
+	"oxygen/worker/internal/fetch"
 	"oxygen/worker/internal/queue"
 	"oxygen/worker/internal/s3"
 	"oxygen/worker/internal/thumbnail"
@@ -73,13 +75,24 @@ func main() {
 		"concurrency", cfg.Concurrency,
 	)
 
+	downloader := fetch.NewDownloader(fetch.Options{
+		MaxBytes:     cfg.SourceURLMaxBytes,
+		StallTimeout: time.Duration(cfg.SourceURLStallSeconds) * time.Second,
+	})
+
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		queue.NewRecoverer(rdb, cfg.QueueKey).Run(ctx)
+	}()
+
 	for i := 0; i < cfg.Concurrency; i++ {
 		wg.Add(1)
 		workerID := i
 		go func() {
 			defer wg.Done()
-			consumer := queue.NewConsumer(rdb, cfg.QueueKey, workerID, store, s3Client, tx, cfg.WorkDir, thumbnailConfig, cfg.ThumbnailJPEGQuality, cfg.ThumbnailPosterWidth)
+			consumer := queue.NewConsumer(rdb, cfg.QueueKey, workerID, store, s3Client, tx, cfg.WorkDir, thumbnailConfig, cfg.ThumbnailJPEGQuality, cfg.ThumbnailPosterWidth, downloader, cfg.MaxJobAttempts)
 			consumer.Run(ctx)
 		}()
 	}

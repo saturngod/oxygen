@@ -144,7 +144,8 @@ Laravel side: `OrganizationLiveStreamsController` (admin CRUD), `LiveStreamServi
 Standalone Go binary (not part of PHP runtime). Talks to shared Postgres + Redis + S3.
 
 - Entry: `cmd/worker/main.go`; `WORKER_CONCURRENCY` goroutines (default 1).
-- Consumes from Redis list `QUEUE_KEY` (default `oxygen-database-queues:transcode`) via BRPOP.
+- Consumes from Redis list `QUEUE_KEY` (default `oxygen-database-queues:transcode`) via BLMOVE into `{QUEUE_KEY}:processing` with a per-job lease (`{QUEUE_KEY}:lease:{id}`); jobs from dead workers are requeued by the worker's recoverer, and `transcodes:fail-stale` (scheduled every 10 min) fails `progress` rows no queue or lease knows about.
+- `source_url` jobs are downloaded through `internal/fetch` (public-IP check at dial time) and ffmpeg/ffprobe run with `-protocol_whitelist file` — never pass a remote URL to ffmpeg.
 - Reads profile from Postgres (does not trust job payload for qualities).
 - Cross-checks `organization_id` for isolation.
 - Single ffmpeg invocation per job (`-filter_complex` + `split`, all renditions + master playlist — never loop per-bitrate).
@@ -163,7 +164,7 @@ A working system runs **six** long-lived processes. `composer run dev` starts on
 | HTTP | `php artisan octane:start` (or `serve`) | Control plane |
 | Queue worker | `php artisan queue:listen` | Laravel jobs (incl. `SendWebhookJob`) |
 | Webhook consumer | `php artisan webhooks:consume` | BRPOPs raw Go events → dispatches jobs |
-| Scheduler | `php artisan schedule:work` | `rollups:prune` daily (`routes/console.php`) |
+| Scheduler | `php artisan schedule:work` | `rollups:prune` daily, `transcodes:fail-stale` every 10 min (`routes/console.php`) |
 | VOD worker | `go run ./cmd/worker` in `golang-queue/` | ffmpeg → HLS → S3 |
 | Live service | `go run ./cmd/live` in `golang-live/` | RTMP :1935 + HLS :8081 |
 

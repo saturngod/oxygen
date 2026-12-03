@@ -39,6 +39,9 @@ type Config struct {
 	FfprobeBin               string
 	FfmpegVideoCodec         string
 	ProgressMinIntervalMs    int
+	SourceURLMaxBytes        int64
+	SourceURLStallSeconds    int
+	MaxJobAttempts           int
 	ThumbnailIntervalSeconds float64
 	ThumbnailWidth           int
 	ThumbnailColumns         int
@@ -116,6 +119,16 @@ func Load() (*Config, error) {
 	}
 	if cfg.ThumbnailWidth*cfg.ThumbnailColumns > 8192 {
 		return nil, fmt.Errorf("thumbnail storyboard width exceeds 8192 pixels")
+	}
+
+	if cfg.SourceURLMaxBytes, err = strconv.ParseInt(getenv("SOURCE_URL_MAX_BYTES", "21474836480"), 10, 64); err != nil || cfg.SourceURLMaxBytes < 1 {
+		return nil, fmt.Errorf("invalid SOURCE_URL_MAX_BYTES: %q", os.Getenv("SOURCE_URL_MAX_BYTES"))
+	}
+	if cfg.SourceURLStallSeconds, err = loadIntInRange("SOURCE_URL_STALL_SECONDS", "60", 5, 3600); err != nil {
+		return nil, err
+	}
+	if cfg.MaxJobAttempts, err = loadIntInRange("MAX_JOB_ATTEMPTS", "3", 1, 20); err != nil {
+		return nil, err
 	}
 
 	cfg.ProgressMinIntervalMs, err = strconv.Atoi(getenv("PROGRESS_MIN_INTERVAL_MS", "2000"))

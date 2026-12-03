@@ -37,6 +37,11 @@ type ThumbnailOptions struct {
 	JPEGQuality          int
 }
 
+// localInputProtocols limits ffmpeg/ffprobe to local files. Sources are always
+// downloaded first, so a crafted container or playlist cannot make ffmpeg open
+// network URLs (SSRF) on the worker's behalf.
+const localInputProtocols = "file"
+
 type MediaInfo struct {
 	Duration           float64
 	DisplayAspectRatio float64
@@ -56,6 +61,7 @@ func NewTranscoder(cfg *config.Config) *Transcoder {
 func (t *Transcoder) ProbeMedia(ctx context.Context, inputURL string) (MediaInfo, error) {
 	cmd := exec.CommandContext(ctx, t.cfg.FfprobeBin,
 		"-v", "quiet",
+		"-protocol_whitelist", localInputProtocols,
 		"-print_format", "json",
 		"-select_streams", "v:0",
 		"-show_entries", "format=duration:stream=width,height,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation",
@@ -143,6 +149,7 @@ func isQuarterTurn(rotation float64) bool {
 func (t *Transcoder) probeHasAudio(ctx context.Context, inputURL string) (bool, error) {
 	cmd := exec.CommandContext(ctx, t.cfg.FfprobeBin,
 		"-v", "quiet",
+		"-protocol_whitelist", localInputProtocols,
 		"-print_format", "json",
 		"-show_streams",
 		"-select_streams", "a",
@@ -260,6 +267,7 @@ func (t *Transcoder) buildArgs(inputURL string, renditions []quality.Rendition, 
 	segmentDuration := strconv.Itoa(segmentDurationSeconds)
 	args := []string{
 		"-hide_banner", "-y",
+		"-protocol_whitelist", localInputProtocols,
 		"-i", inputURL,
 	}
 

@@ -26,7 +26,7 @@ No lint/typecheck config. No Makefile or task runner.
 |---|---|
 | `cmd/worker` | Entrypoint, config load, signal handling, goroutine pool |
 | `internal/config` | Env loading via godotenv (`.env` in dev, real env in prod) |
-| `internal/queue` | Redis BRPOP consumer, full job pipeline orchestration |
+| `internal/queue` | Redis BLMOVE consumer with lease + recoverer (`reliable.go`), full job pipeline orchestration |
 | `internal/db` | pgx pool, `media_files` + `media_file_profiles` queries |
 | `internal/s3` | Source download + streaming bucket upload (two separate S3 clients) |
 | `internal/transcode` | ffmpeg command builder, progress parser, codec auto-detect |
@@ -77,13 +77,13 @@ The worker re-reads `media_file_profiles` from Postgres (does not trust payload 
 
 ## Pipeline flow (per job)
 
-1. BRPOP from queue key (30s timeout, graceful on context cancel)
+1. BLMOVE from queue key into `{QUEUE_KEY}:processing` (30s timeout), set lease `{QUEUE_KEY}:lease:{id}` refreshed every 30s; job is removed from the processing list when handling returns
 2. Decode JSON payload, validate `id` + `organization_id` present
 3. Load `media_files` row from Postgres (org-scoped query)
 4. Load `media_file_profiles` row → get `qualities` array
 5. Set `status=progress, progress=0`
 6. Create per-job temp dir under `WORK_DIR` (deferred cleanup)
-7. Download source from S3 to local file, OR use `source_url` if no `file_path`
+7. Download source from S3, OR download `source_url` via `internal/fetch` (never pass URLs to ffmpeg); reject HLS playlists
 8. Probe duration with ffprobe
 9. Build ffmpeg command from quality map, run with `-progress pipe:1`
 10. Parse `out_time_us` lines → compute percent, throttle DB writes (≥2s interval + whole-percent change)

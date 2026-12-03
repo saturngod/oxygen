@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"oxygen/worker/internal/db"
+	"oxygen/worker/internal/fetch"
 	"oxygen/worker/internal/thumbnail"
 	"oxygen/worker/internal/transcode"
 
@@ -63,9 +64,11 @@ type Consumer struct {
 	thumbnailConfig      thumbnail.Config
 	thumbnailJPEGQuality int
 	thumbnailPosterWidth int
+	downloader           *fetch.Downloader
+	maxAttempts          int
 }
 
-func NewConsumer(rdb *redis.Client, queueKey string, workerID int, store *db.Store, s3 S3Client, tx *transcode.Transcoder, workDir string, thumbnailConfig thumbnail.Config, thumbnailJPEGQuality, thumbnailPosterWidth int) *Consumer {
+func NewConsumer(rdb *redis.Client, queueKey string, workerID int, store *db.Store, s3 S3Client, tx *transcode.Transcoder, workDir string, thumbnailConfig thumbnail.Config, thumbnailJPEGQuality, thumbnailPosterWidth int, downloader *fetch.Downloader, maxAttempts int) *Consumer {
 	return &Consumer{
 		rdb:                  rdb,
 		queueKey:             queueKey,
@@ -79,6 +82,8 @@ func NewConsumer(rdb *redis.Client, queueKey string, workerID int, store *db.Sto
 		thumbnailConfig:      thumbnailConfig,
 		thumbnailJPEGQuality: thumbnailJPEGQuality,
 		thumbnailPosterWidth: thumbnailPosterWidth,
+		downloader:           downloader,
+		maxAttempts:          maxAttempts,
 	}
 }
 
@@ -92,12 +97,14 @@ func (c *Consumer) Run(ctx context.Context) {
 			return
 		}
 
-		res, err := c.rdb.BRPop(ctx, brpopTimeout, c.queueKey).Result()
+		// BLMOVE (not BRPOP) keeps the job in a processing list until it is
+		// finished, so a worker crash cannot lose it. See reliable.go.
+		raw, err := c.rdb.BLMove(ctx, c.queueKey, processingKey(c.queueKey), "RIGHT", "LEFT", brpopTimeout).Result()
 		if err != nil {
 			if errors.Is(err, redis.Nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
-			c.log.Error("brpop failed", "err", err)
+			c.log.Error("blmove failed", "err", err)
 			select {
 			case <-ctx.Done():
 				return
@@ -105,13 +112,7 @@ func (c *Consumer) Run(ctx context.Context) {
 			}
 			continue
 		}
-		if len(res) < 2 {
-			c.log.Error("brpop returned unexpected payload", "res", res)
-			continue
-		}
-
-		raw := res[1]
-		c.handle(claimedJobContext(ctx), raw)
+		c.handleClaimed(claimedJobContext(ctx), raw)
 	}
 }
 
@@ -122,7 +123,16 @@ func claimedJobContext(pollContext context.Context) context.Context {
 	return context.WithoutCancel(pollContext)
 }
 
-func (c *Consumer) handle(ctx context.Context, raw string) {
+// handleClaimed runs a job taken from the queue and then removes it from the
+// processing list. Any return path, success or failure, finishes the job; only
+// a dead process leaves it behind for the Recoverer.
+func (c *Consumer) handleClaimed(ctx context.Context, raw string) {
+	defer func() {
+		if err := c.rdb.LRem(ctx, processingKey(c.queueKey), 1, raw).Err(); err != nil {
+			c.log.Error("remove finished job from processing list failed", "err", err)
+		}
+	}()
+
 	var job Job
 	if err := json.Unmarshal([]byte(raw), &job); err != nil {
 		c.log.Error("decode job failed", "err", err)
@@ -133,6 +143,36 @@ func (c *Consumer) handle(ctx context.Context, raw string) {
 		c.log.Error("job missing required fields", "job", job)
 		return
 	}
+
+	l := acquireLease(ctx, c.rdb, leaseKey(c.queueKey, job.ID), c.log)
+	defer func() {
+		l.release()
+		c.rdb.Del(ctx, leaseKey(c.queueKey, job.ID))
+		c.rdb.HDel(ctx, attemptsKey(c.queueKey), job.ID)
+	}()
+
+	attempts, err := c.rdb.HIncrBy(ctx, attemptsKey(c.queueKey), job.ID, 1).Result()
+	if err != nil {
+		c.log.Error("count job attempts failed", "err", err, "media_file_id", job.ID)
+	}
+	if exceedsAttempts(attempts, c.maxAttempts) {
+		// The job was recovered from dead workers too many times; it is most
+		// likely what kills them (e.g. OOM). Fail it instead of looping.
+		c.log.Error("job exceeded max attempts", "media_file_id", job.ID, "attempts", attempts)
+		if mediaFile, loadErr := c.store.LoadMediaFile(ctx, job.ID, job.OrganizationID); loadErr == nil && mediaFile != nil {
+			c.markFailedWithWebhook(ctx, job, mediaFile, 0)
+		}
+		return
+	}
+
+	c.handle(ctx, job)
+}
+
+func exceedsAttempts(attempts int64, maxAttempts int) bool {
+	return maxAttempts > 0 && attempts > int64(maxAttempts)
+}
+
+func (c *Consumer) handle(ctx context.Context, job Job) {
 
 	c.log.Info("job received",
 		"media_file_id", job.ID,
@@ -203,9 +243,23 @@ func (c *Consumer) handle(ctx context.Context, raw string) {
 			return
 		}
 	} else if mediaFile.SourceURL != nil && *mediaFile.SourceURL != "" {
-		sourcePath = *mediaFile.SourceURL
+		// Never hand a user URL to ffmpeg: download it through the
+		// address-checked client and transcode the local copy.
+		sourcePath = filepath.Join(jobDir, "source")
+		written, err := c.downloader.Download(ctx, *mediaFile.SourceURL, sourcePath)
+		if err != nil {
+			c.log.Error("download source url failed", "err", err, "media_file_id", job.ID, "bytes", written)
+			c.markFailedWithWebhook(ctx, job, mediaFile, 0)
+			return
+		}
 	} else {
 		c.log.Error("no source file_path or source_url", "media_file_id", job.ID)
+		c.markFailedWithWebhook(ctx, job, mediaFile, 0)
+		return
+	}
+
+	if err := fetch.CheckMediaFile(sourcePath); err != nil {
+		c.log.Error("source rejected", "err", err, "media_file_id", job.ID)
 		c.markFailedWithWebhook(ctx, job, mediaFile, 0)
 		return
 	}
